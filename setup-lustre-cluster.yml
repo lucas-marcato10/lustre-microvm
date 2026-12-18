@@ -1,0 +1,388 @@
+---
+# setup-lustre-cluster.yml
+#
+# Configura o cluster Lustre de teste (co1-srv + co1-cli) via ltvm.
+#
+# O que faz:
+#   1. Limpa PID files stale (necessário após stop/start das MicroVMs)
+#   2. Garante que as VMs estão rodando
+#   3. Sobe Lustre no server (ltvm llmount — MGS+MDS+12 OSTs)
+#   4. Monta o client
+#   5. Cria pools (lustre.disk, lustre.lnbr)
+#   6. Ativa quota (conf_param usrgrp)
+#   7. Cria árvore /ibira (projetos, beamlines, extensões)
+#
+# Este playbook é IDEMPOTENTE e representa o ESTADO INICIAL.
+# Não deve ser desmontado após testes — rode ele para restaurar.
+#
+# Uso (SEM sudo — o usuário precisa estar no grupo ltvm):
+#   set -a && source .env && set +a
+#   ansible-playbook setup-lustre-cluster.yml
+#
+# Só pools+quotas (sem re-formatar nada):
+#   ansible-playbook setup-lustre-cluster.yml --tags pools_quotas
+#
+# Pré-requisitos:
+#   - ltvm instalado e usuário no grupo ltvm (ltvm doctor confirma)
+#   - .env com LUSTRE_USER e LUSTRE_PASS
+#   - VMs criadas (co1-srv, co1-cli) — o playbook cria se faltarem
+
+- name: Configurar cluster Lustre de teste
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars:
+    server_name: co1-srv
+    client_name: co1-cli
+    server_ip: 192.168.100.134
+    client_ip: 192.168.100.33
+    mount_point: /mnt/lustre
+    ibira_link: /ibira
+    ssh_opts: "-o ConnectTimeout=5 -o StrictHostKeyChecking=no"
+
+    # Pools e quotas do server agora vivem no role:
+    #   roles/lustre_pools_quotas/defaults/main.yml
+    # Para mudar a topologia de pools/OSTs/quota, edite lá.
+
+  tasks:
+
+    # ============================================================
+    # 1. PREPARAÇÃO DO HOST
+    # ============================================================
+
+    - name: "Limpar PID files stale (necessário após stop/start)"
+      ansible.builtin.command:
+        cmd: "rm -f /opt/qemu-vms/sockets/{{ item }}.pid"
+      loop:
+        - "{{ server_name }}"
+        - "{{ client_name }}"
+      # sem become: os .pid pertencem ao usuário (dir sticky) — roda sem sudo
+      changed_when: true
+      ignore_errors: true
+
+    - name: "Verificar estado das VMs"
+      ansible.builtin.command:
+        cmd: "ltvm list"
+      register: vm_list
+      changed_when: false
+
+    - name: "Mostrar estado das VMs"
+      ansible.builtin.debug:
+        msg: "{{ vm_list.stdout_lines }}"
+
+    # ============================================================
+    # 1b. CRIAR VMs (se não existirem)
+    # ============================================================
+
+    - name: "Criar server (MGS + MDS + 12 OSTs) se não existir"
+      ansible.builtin.command:
+        cmd: >-
+          ltvm create {{ server_name }} rocky9
+          --vcpus 2 --mem 4096
+          --mdt-disks 1 --ost-disks 12 --disk-size 1G
+      when: server_name not in vm_list.stdout
+      # sem become: grupo ltvm cria VMs como usuário comum
+      changed_when: true
+      timeout: 120
+
+    - name: "Criar client se não existir"
+      ansible.builtin.command:
+        cmd: >-
+          ltvm create {{ client_name }} rocky9
+          --vcpus 2 --mem 2048 --root-size 20G
+      when: client_name not in vm_list.stdout
+      # sem become: grupo ltvm cria VMs como usuário comum
+      changed_when: true
+      timeout: 120
+
+    - name: "Aguardar ssh responder nas VMs (boot completo)"
+      ansible.builtin.shell: |
+        ssh {{ ssh_opts }} {{ item }} 'true'
+      loop:
+        - "{{ server_name }}"
+        - "{{ client_name }}"
+      register: vm_ssh_wait
+      until: vm_ssh_wait.rc == 0
+      retries: 30
+      delay: 5
+      changed_when: false
+
+    - name: "Atualizar estado das VMs"
+      ansible.builtin.command:
+        cmd: "ltvm list"
+      register: vm_list
+      changed_when: false
+
+    - name: "Descobrir IPs das VMs"
+      ansible.builtin.shell: |
+        ltvm list | awk '/{{ server_name }}/ {print $2}'
+      register: server_ip_raw
+      changed_when: false
+
+    - name: "Definir IP do server"
+      ansible.builtin.set_fact:
+        server_ip: "{{ server_ip_raw.stdout | trim }}"
+
+    - name: "Descobrir IP do client"
+      ansible.builtin.shell: |
+        ltvm list | awk '/{{ client_name }}/ {print $2}'
+      register: client_ip_raw
+      changed_when: false
+
+    - name: "Definir IP do client"
+      ansible.builtin.set_fact:
+        client_ip: "{{ client_ip_raw.stdout | trim }}"
+
+    - name: "Configurar /etc/hosts no host (co1-srv + co1-cli)"
+      ansible.builtin.shell: |
+        grep -q '{{ server_name }}' /etc/hosts || echo '{{ server_ip }} {{ server_name }}' >> /etc/hosts
+        grep -q '{{ client_name }}' /etc/hosts || echo '{{ client_ip }} {{ client_name }}' >> /etc/hosts
+      changed_when: true
+      failed_when: false
+      # best-effort sem sudo: o ssh resolve os nomes por ~/.ssh/config
+      # (HostName IP) e os guests montam por IP — /etc/hosts é só apoio
+
+    - name: "Verificar resolução de nomes"
+      ansible.builtin.shell: |
+        getent hosts {{ server_name }} && getent hosts {{ client_name }}
+      register: dns_check
+      changed_when: false
+
+    - name: "Mostrar DNS"
+      ansible.builtin.debug:
+        msg: "{{ dns_check.stdout_lines }}"
+
+    # ============================================================
+    # 2. SERVER: llmount (MGS + MDS + 12 OSTs)
+    # ============================================================
+
+    - name: "Limpar Lustre anterior no server (llumount)"
+      ansible.builtin.command:
+        cmd: "ltvm llumount {{ server_name }}"
+      register: llumount_result
+      changed_when: true
+      failed_when: false
+      timeout: 120
+
+    - name: "Subir Lustre no server (ltvm llmount)"
+      ansible.builtin.command:
+        cmd: "ltvm llmount {{ server_name }}"
+      register: llmount_result
+      changed_when: true
+      timeout: 300
+
+    - name: "Mostrar resultado do llmount"
+      ansible.builtin.debug:
+        msg: "{{ llmount_result.stdout_lines[-5:] }}"
+
+    # ============================================================
+    # 3. CLIENT: montar Lustre
+    # ============================================================
+
+    - name: "Carregar módulos Lustre no client"
+      ansible.builtin.command:
+        cmd: >-
+          ssh {{ ssh_opts }} root@{{ client_name }}
+          'modprobe lustre 2>&1; modprobe lnet 2>&1; lctl network up 2>&1'
+      changed_when: true
+      failed_when: false
+
+    - name: "Criar mount point no client"
+      ansible.builtin.command:
+        cmd: "ssh {{ ssh_opts }} root@{{ client_name }} 'mkdir -p {{ mount_point }}'"
+      changed_when: true
+
+    - name: "Montar Lustre no client"
+      ansible.builtin.command:
+        cmd: >-
+          ssh {{ ssh_opts }} root@{{ client_name }}
+          'mount -t lustre {{ server_ip }}@tcp:/lustre {{ mount_point }} 2>&1'
+      register: client_mount
+      changed_when: true
+      failed_when: false
+      timeout: 60
+
+    - name: "Verificar mount do client"
+      ansible.builtin.command:
+        cmd: >-
+          ssh {{ ssh_opts }} root@{{ client_name }}
+          'df -h {{ mount_point }} 2>&1'
+      register: client_df
+      changed_when: false
+
+    - name: "Mostrar mount do client"
+      ansible.builtin.debug:
+        msg: "{{ client_df.stdout_lines }}"
+
+    # ============================================================
+    # 4+5. SERVER: pools e quota (role lustre_pools_quotas)
+    # ============================================================
+    #
+    # Com a tag pools_quotas dá para rodar SÓ isto:
+    #   ansible-playbook setup-lustre-cluster.yml --tags pools_quotas
+    # (o resto do playbook faz llumount/llmount, que re-formata o
+    #  filesystem — não rode tudo só para criar pool)
+
+    - name: "Configurar pools e quotas no server"
+      ansible.builtin.include_role:
+        name: lustre_pools_quotas
+        apply:
+          tags:
+            - pools_quotas
+      vars:
+        lustre_server_target: "{{ server_name }}"
+        lustre_ssh_opts: "{{ ssh_opts }}"
+        lustre_mount_point: "{{ mount_point }}"
+      tags:
+        - pools_quotas
+
+    # ============================================================
+    # 6. CLIENT: árvore /ibira (script ibira-replicate.sh)
+    # ============================================================
+
+    - name: "Copiar ibira-replicate.sh para o client"
+      ansible.builtin.shell: |
+        ssh {{ ssh_opts }} root@{{ client_name }} 'cat > /tmp/ibira-replicate.sh' < {{ playbook_dir }}/ibira-replicate.sh
+      changed_when: true
+
+    - name: "Executar ibira-replicate.sh"
+      ansible.builtin.command:
+        cmd: "ssh {{ ssh_opts }} root@{{ client_name }} 'bash /tmp/ibira-replicate.sh'"
+      register: ibira_result
+      changed_when: true
+      timeout: 600
+
+    - name: "Mostrar resultado do ibira-replicate"
+      ansible.builtin.debug:
+        msg: "{{ ibira_result.stdout_lines[-15:] }}"
+
+    # ============================================================
+    # 6b. CLIENT: usuário + Docker
+    # ============================================================
+
+    - name: "Verificar se variáveis de usuário estão definidas"
+      ansible.builtin.assert:
+        that:
+          - lookup('env', 'LUSTRE_USER') | length > 0
+          - lookup('env', 'LUSTRE_PASS') | length > 0
+        fail_msg: "Defina LUSTRE_USER e LUSTRE_PASS como variáveis de ambiente antes de rodar."
+        success_msg: "Variáveis de usuário definidas."
+
+    - name: "Criar usuário no client"
+      ansible.builtin.shell: |
+        ssh {{ ssh_opts }} root@{{ client_name }} '
+        USERNAME="{{ lookup("env", "LUSTRE_USER") }}"
+        PASSWORD="{{ lookup("env", "LUSTRE_PASS") }}"
+        # Criar user se não existir
+        if ! id "$USERNAME" &>/dev/null; then
+          useradd -m -s /bin/bash "$USERNAME"
+          echo "$USERNAME:$PASSWORD" | chpasswd
+          echo "user_created"
+        else
+          echo "user_exists"
+        fi
+        # Adicionar ao grupo wheel (ou root se wheel não existir)
+        if getent group wheel &>/dev/null; then
+          usermod -aG wheel "$USERNAME"
+          echo "added_to_wheel"
+        elif getent group root &>/dev/null; then
+          usermod -aG root "$USERNAME"
+          echo "added_to_root"
+        fi
+        '
+      register: user_result
+      changed_when: "'user_created' in user_result.stdout"
+      no_log: true
+
+    - name: "Resultado do usuário"
+      ansible.builtin.debug:
+        msg: "{{ user_result.stdout_lines | select('match', '^(user_|added_)') | list }}"
+
+    - name: "Adicionar repo Docker CE no client"
+      ansible.builtin.shell: |
+        ssh {{ ssh_opts }} root@{{ client_name }} '
+        dnf config-manager --add-repo https://download.docker.com/linux/centos/docker-ce.repo 2>&1
+        dnf install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin 2>&1 | tail -5
+        '
+      register: docker_install
+      changed_when: "'Complete' in docker_install.stdout or 'Installed' in docker_install.stdout"
+      timeout: 300
+
+    - name: "Habilitar e iniciar Docker no client"
+      ansible.builtin.shell: |
+        ssh {{ ssh_opts }} root@{{ client_name }} '
+        systemctl enable docker 2>&1
+        systemctl start docker 2>&1
+        systemctl is-active docker 2>&1
+        '
+      register: docker_status
+      changed_when: false
+
+    - name: "Adicionar usuário ao grupo docker"
+      ansible.builtin.shell: |
+        ssh {{ ssh_opts }} root@{{ client_name }} '
+        usermod -aG docker "{{ lookup("env", "LUSTRE_USER") }}" 2>&1
+        '
+      no_log: true
+      changed_when: true
+
+    - name: "Verificar Docker"
+      ansible.builtin.shell: |
+        ssh {{ ssh_opts }} root@{{ client_name }} '
+        echo "docker: $(docker --version 2>&1)"
+        echo "compose: $(docker compose version 2>&1)"
+        echo "status: $(systemctl is-active docker)"
+        '
+      register: docker_check
+      changed_when: false
+
+    - name: "Mostrar Docker"
+      ansible.builtin.debug:
+        msg: "{{ docker_check.stdout_lines }}"
+
+    # ============================================================
+    # 7. VERIFICAÇÃO FINAL
+    # ============================================================
+
+    - name: "Verificação final — projetos"
+      ansible.builtin.command:
+        cmd: >-
+          ssh {{ ssh_opts }} root@{{ client_name }}
+          'lfs project {{ mount_point }} 2>/dev/null'
+      register: projects_check
+      changed_when: false
+
+    - name: "Verificação final — beamlines"
+      ansible.builtin.command:
+        cmd: >-
+          ssh {{ ssh_opts }} root@{{ client_name }}
+          'lfs project {{ mount_point }}/lnls/beamlines 2>/dev/null'
+      register: beamlines_check
+      changed_when: false
+
+    - name: "Verificação final — pools"
+      ansible.builtin.command:
+        cmd: "ssh {{ ssh_opts }} {{ server_name }} 'lfs pool_list lustre 2>&1'"
+      register: pools_check
+      changed_when: false
+
+    - name: "Verificação final — lfs df"
+      ansible.builtin.command:
+        cmd: >-
+          ssh {{ ssh_opts }} root@{{ client_name }}
+          'lfs df {{ mount_point }} 2>&1 | tail -3'
+      register: df_check
+      changed_when: false
+
+    - name: "ESTADO INICIAL CONFIGURADO"
+      ansible.builtin.debug:
+        msg:
+          - "=== Projetos raiz ==="
+          - "{{ projects_check.stdout_lines }}"
+          - "=== Beamlines ==="
+          - "{{ beamlines_check.stdout_lines }}"
+          - "=== Pools ==="
+          - "{{ pools_check.stdout_lines }}"
+          - "=== lfs df ==="
+          - "{{ df_check.stdout_lines }}"

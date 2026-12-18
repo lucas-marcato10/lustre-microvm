@@ -1,0 +1,66 @@
+---
+# roles/lustre_pools_quotas/defaults/main.yml
+#
+# Topologia de pools e quotas do server Lustre.
+# O playbook sobrescreve alvo/ssh/mount via include_role.vars;
+# o resto (pools, OSTs, quota) é editado AQUI.
+
+# Alvo ssh do server (precisa de entrada em ~/.ssh/config).
+# O ssh cai como root no guest (validado com `whoami`).
+lustre_server_target: co1-srv
+
+# Opções ssh usadas em todas as chamadas do role.
+lustre_ssh_opts: "-o ConnectTimeout=5 -o StrictHostKeyChecking=no"
+
+# Nome do filesystem — o "lustre" de 192.168.100.134@tcp:/lustre.
+lustre_fsname: lustre
+
+# Ponto de montagem do filesystem NO SERVER (para o check de quota).
+lustre_mount_point: /mnt/lustre
+
+# Pools: nome completo (fsname.poolnome) → lista de OSTs.
+# As OSTs vão SEM o prefixo do fsname e SEM _UUID — o task monta
+# "OST0000_UUID" na hora, forma aceita pelo lctl pool_add.
+lustre_pools:
+  lustre.disk:
+    - OST0000
+    - OST0001
+    - OST0002
+    - OST0003
+    - OST0004
+    - OST0005
+    - OST0006
+    - OST0007
+    - OST0008
+    - OST0009
+    - OST000a
+    - OST000b
+  lustre.lnbr:
+    - OST0008
+    - OST0009
+    - OST000a
+    - OST000b
+
+# Targets completos (com o nome do fs) para a quota.
+lustre_mdt_targets:
+  - lustre-MDT0000
+
+lustre_ost_targets:
+  - lustre-OST0000
+  - lustre-OST0001
+  - lustre-OST0002
+  - lustre-OST0003
+  - lustre-OST0004
+  - lustre-OST0005
+  - lustre-OST0006
+  - lustre-OST0007
+  - lustre-OST0008
+  - lustre-OST0009
+  - lustre-OST000a
+  - lustre-OST000b
+
+# Tipo de quota ligado em cada target (conf_param quota_slave.enabled).
+lustre_quota_types: usrgrp
+
+# Liga/desliga as tarefas de verificação no fim do role.
+lustre_pools_quotas_verify: true

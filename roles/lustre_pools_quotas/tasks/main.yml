@@ -1,0 +1,105 @@
+---
+# roles/lustre_pools_quotas/tasks/main.yml
+#
+# Pools e quotas no server Lustre, via ssh (cai como root no guest).
+#
+# Ordem:
+#   1. SANIDADE — o server precisa estar com Lustre de pé
+#   2. POOLS    — cria cada pool de lustre_pools e popula com as OSTs
+#   3. QUOTA    — liga quota usrgrp no MDT e em cada OST
+#   4. CHECK    — mostra o resultado final
+#
+# Idempotência: pools já listados são pulados. Quota é re-aplicada
+# sempre (conf_param é persistente e re-aplicar o mesmo valor é
+# inofensivo), por isso "changed" todo run.
+
+# ============================================================
+# 1. SANIDADE
+# ============================================================
+
+- name: "Sanidade — server responde com Lustre ativo"
+  ansible.builtin.command:
+    cmd: "ssh {{ lustre_ssh_opts }} {{ lustre_server_target }} 'lctl dl'"
+  register: lustre_server_devices
+  changed_when: false
+
+- name: "Sanidade — mostrar resumo"
+  ansible.builtin.debug:
+    msg: "lctl dl retornou {{ lustre_server_devices.stdout_lines | length }} devices no server"
+
+# ============================================================
+# 2. POOLS
+# ============================================================
+
+- name: "Pools — listar os que já existem"
+  ansible.builtin.command:
+    cmd: "ssh {{ lustre_ssh_opts }} {{ lustre_server_target }} 'lfs pool_list {{ lustre_fsname }}'"
+  register: lustre_pools_before
+  changed_when: false
+
+- name: "Pools — criar e popular cada pool que falta"
+  ansible.builtin.shell: |
+    ssh {{ lustre_ssh_opts }} {{ lustre_server_target }} '
+    lctl pool_new {{ item.key }} 2>&1 || true
+    {% for ost in item.value %}
+    lctl pool_add {{ item.key }} {{ ost }}_UUID 2>&1 || true
+    {% endfor %}
+    '
+  loop: "{{ lustre_pools | dict2items }}"
+  loop_control:
+    label: "{{ item.key }} ({{ item.value | length }} OSTs)"
+  when: item.key not in lustre_pools_before.stdout
+  changed_when: true
+
+- name: "Pools — listar de novo"
+  ansible.builtin.command:
+    cmd: "ssh {{ lustre_ssh_opts }} {{ lustre_server_target }} 'lfs pool_list {{ lustre_fsname }}'"
+  register: lustre_pools_after
+  changed_when: false
+
+- name: "Pools — estado final"
+  ansible.builtin.debug:
+    msg: "{{ lustre_pools_after.stdout_lines }}"
+
+# ============================================================
+# 3. QUOTA
+# ============================================================
+
+- name: "Quota — ligar {{ lustre_quota_types }} no(s) MDT(s)"
+  ansible.builtin.shell: |
+    ssh {{ lustre_ssh_opts }} {{ lustre_server_target }} '
+    lctl conf_param {{ item }}.quota_slave.enabled={{ lustre_quota_types }} 2>&1 || true
+    '
+  loop: "{{ lustre_mdt_targets }}"
+  loop_control:
+    label: "{{ item }}"
+  changed_when: true
+
+- name: "Quota — ligar {{ lustre_quota_types }} nas OSTs"
+  ansible.builtin.shell: |
+    ssh {{ lustre_ssh_opts }} {{ lustre_server_target }} '
+    lctl conf_param {{ item }}.quota_slave.enabled={{ lustre_quota_types }} 2>&1 || true
+    '
+  loop: "{{ lustre_ost_targets }}"
+  loop_control:
+    label: "{{ item }}"
+  changed_when: true
+
+# ============================================================
+# 4. CHECK
+# ============================================================
+
+- name: "Check — quota do projeto 0"
+  ansible.builtin.command:
+    cmd: >-
+      ssh {{ lustre_ssh_opts }} {{ lustre_server_target }}
+      'lfs quota -q -p 0 {{ lustre_mount_point }} 2>&1 | head -3'
+  register: lustre_quota_check
+  changed_when: false
+  failed_when: false
+  when: lustre_pools_quotas_verify | bool
+
+- name: "Check — mostrar quota"
+  ansible.builtin.debug:
+    msg: "{{ lustre_quota_check.stdout_lines }}"
+  when: lustre_pools_quotas_verify | bool
